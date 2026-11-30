@@ -23,7 +23,7 @@
 
 uint16_t channel = 15;
 uint16_t PAN_ID = 0x6769;
-uint16_t MY_ID = 0x1718;
+uint16_t MY_ID = 0x1716;  //16,17,18,19
 volatile bool connected = false;
 volatile bool master = false;
 volatile bool ColorOffset = false;  //decides with what colour a node have to start
@@ -36,6 +36,14 @@ struct PeerNode {
 };
 
 PeerNode nodes[MAX_NODES];  //by default all is set at 0 by the compiler
+
+struct StartMessage{
+
+  bool start;
+  unsigned long timeToStart;
+
+};
+
 
 static enum{
   HELLO_PKT = 0,
@@ -133,17 +141,13 @@ class ServerCallbacks : public BLEServerCallbacks{
 
 };
 
-void start_packet(){
-
-
-}
 
 void updateNodeHeartbeat(uint16_t addr) {
   if (addr == 0 || addr == 0xFFFF || addr == MY_ID) return;
-
+  
   unsigned long now = millis();
   int freeSlot = -1;
-
+  
   for (int i = 0; i < MAX_NODES; i++) {
     if (nodes[i].active) {
       if (nodes[i].addr == addr) {
@@ -154,14 +158,14 @@ void updateNodeHeartbeat(uint16_t addr) {
       freeSlot = i; //stores the first free slot
     }
   }
-
+  
   //if not in the list, new node added
   if (freeSlot != -1) {
     nodes[freeSlot].addr = addr;
     nodes[freeSlot].lastSeen = now;
     nodes[freeSlot].active = true;
   }
-
+  
   uint8_t activeCounter = 0;          //counter for active nodes
   for (int i = 0; i < MAX_NODES; i++) {
     if (nodes[i].active) {
@@ -175,6 +179,12 @@ void updateNodeHeartbeat(uint16_t addr) {
   
 }
 
+void start_packet(){
+
+
+
+
+}
 
 void pruneDeadNodes() {       //remove dead nodes from the array
   unsigned long now = millis();
@@ -187,7 +197,6 @@ void pruneDeadNodes() {       //remove dead nodes from the array
     } 
   }
 }
-
 
                                     //0                     1
 volatile bool received = false, isHelloPacket = false, isStartPacket = false;
@@ -215,6 +224,27 @@ void sendHelloPacket(){
 
 }
 
+void sendStartPacket(){   //sent only by the master
+
+  StartMessage str;
+  str.start = true;
+  str.timeToStart = 500;
+  unsigned long startTimestamp = millis();
+
+  if(IoTBoard::runEvery(50,5)){
+    for(int i = 0; i < 5; i++){
+        unsigned long now = millis() - startTimestamp;
+
+        zigbee->startPacket();
+        str.timeToStart -= now;
+        zigbee->writeBytes((uint8_t*)&str,sizeof(StartMessage));
+        zigbee->sendPacket(0xFFFF, false);  //false means that we do not want ACK
+      
+    }
+
+  }
+
+}
 
 void setup(){
 
