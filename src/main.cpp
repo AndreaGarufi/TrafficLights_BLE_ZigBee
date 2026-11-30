@@ -4,72 +4,62 @@
 #define SERVICE_UUID "70cb215d-b1a7-4963-90c4-5ad3a70caf0c"
 
 // One characteristic for each configuration parameter
-#define MASTER_UUID       "41cf179f-f164-494b-9225-55daf6f574a4"
-#define ColorOffset_UUID    "98ac8717-565f-4356-bb76-82fbc390f509"
+#define MASTER_UUID      "41cf179f-f164-494b-9225-55daf6f574a4"
+#define ColorOffset_UUID "98ac8717-565f-4356-bb76-82fbc390f509"
 
-#define MAX_NODES 4
-#define HEARTBEAT_INTERVAL 500  //the boards will send Hello_packet every 500ms
-#define NODE_TIMEOUT       5000  //timeout used to eventually remove a board (if dead) 
+#define MAX_NODES          4
+#define HEARTBEAT_INTERVAL 500   // Interval between HELLO packets in milliseconds
+#define NODE_TIMEOUT       5000  // Remove peers after this many milliseconds without a HELLO
 
 /**
  * Configuration variables:
- * channel   : 802.15.4 channel, possible values 15-20-25-26
- * PAN_ID    : id of the private ZigBee network, necessary for communication
- * MY_ID     : id of the device inside the ZigBee PAN
- * connected : whether or not the device is connected to the BLE PAN
- * master    : whether or not the device is the master
- * ColorOffset : start color of the specific board
+ * channel     : 802.15.4 channel (15, 20, 25, or 26)
+ * PAN_ID      : ID of the private ZigBee network
+ * MY_ID       : ID of the device inside the ZigBee PAN
+ * connected   : whether a BLE client is connected
+ * master      : whether this device is the master
+ * ColorOffset : initial light color of this board
  */
 
 uint16_t channel = 15;
 uint16_t PAN_ID = 0x6769;
-uint16_t MY_ID = 0x1719;  //16,17,18,19
+uint16_t MY_ID = 0x1716;  // 16, 17, 18, 19
 volatile bool connected = false;
 volatile bool master = false;
-volatile bool ColorOffset = false;  //decides with what colour a node have to start
-volatile bool isIdle = true;
+volatile bool ColorOffset = false;  // Selects the node's initial light color
 
-volatile bool isStart = false;  //when is true the trafficLights will start to work
+volatile bool isIdle = true;    // Enables the state of error
+volatile bool isStart = false;  // Enables the traffic light cycle
 
-                                    //0                     1
-volatile bool received = false, isHelloPacket = false;
-uint8_t pktType = 0;
-volatile unsigned long receivedTimeToStart = 0;
-
-volatile bool waitingToStart = false; //is the master ready to start?
+volatile bool waitingToStart = false;  // A synchronized start is pending
 unsigned long startSyncTimestamp = 0;
 unsigned long startWaitDuration = 0;
 
+volatile bool isSendingCountdown = false;
+uint8_t countdownSentCount = 0;  // Number of START packets sent in the current burst (we send 9 packets)
+unsigned long lastCountdownStep = 0;
+
 volatile bool tlInitialized = false;
 
-struct PeerNode {
+struct PeerNode { // Struct that represents a single node and its state
   uint16_t addr;
-  unsigned long lastSeen; // Timestamp millis() from last HELLO
+  unsigned long lastSeen;  // millis() timestamp of the last HELLO
   bool active;
 };
 
-PeerNode nodes[MAX_NODES];  //by default all is set at 0 by the compiler
+PeerNode nodes[MAX_NODES];  // Zero-initialized at startup
 
-struct StartMessage{
-
-  bool start;
+// The START payload is sent using this struct's byte layout.
+struct StartMessage {
   unsigned long timeToStart;
-
 };
 
-static enum{
+static enum {
   HELLO_PKT = 0,
   START_PKT = 1
-}PacketType;
+} PacketType;
 
-static enum{
-  TL_GREEN = 0,
-  TL_YELLOW = 1,
-  TL_RED = 2
-}TrafficLed;
-
-
-static void applyZigbeeConfig() {            //ZigBee setup
+static void applyZigbeeConfig() {  // Apply the ZigBee network settings
   if (!zigbee) {
     return;
   }
@@ -83,79 +73,8 @@ static void applyZigbeeConfig() {            //ZigBee setup
                 channel, PAN_ID, MY_ID, master ? "true" : "false");
 }
 
-void trafficLights() {
-  static uint8_t phase = 0;
-  static unsigned long lastSwitch = 0;
-
-  // Durata delle 4 fasi: 3s Verde, 1s Giallo, 3s Rosso, 1s Rosso (mentre l'altro ha il giallo)
-  const unsigned long phaseDurations[4] = {3000, 1000, 3000, 1000};
-
-  // All'avvio sincronizzato imposta la fase iniziale in base a ColorOffset:
-  // true  -> parte dalla Fase 0 (Verde)
-  // false -> parte dalla Fase 2 (Rosso)
-  if (!tlInitialized) {
-    phase = ColorOffset ? 0 : 2;
-    lastSwitch = millis();
-    tlInitialized = true;
-  } else if (millis() - lastSwitch >= phaseDurations[phase]) {
-    lastSwitch = millis();
-    phase = (phase + 1) % 4;
-  }
-
-  // Aggiorna i LED in base alla fase corrente[cite: 15]
-  switch (phase) {
-    case 0: // VERDE (3 secondi)
-      digitalWrite(LED_GREEN, HIGH);
-      digitalWrite(LED_YELLOW, LOW);
-      digitalWrite(LED_RED, LOW);
-      break;
-
-    case 1: // GIALLO (1 secondo)
-      digitalWrite(LED_GREEN, LOW);   // Metti HIGH se vuoi Verde+Giallo insieme[cite: 2]
-      digitalWrite(LED_YELLOW, HIGH);
-      digitalWrite(LED_RED, LOW);
-      break;
-
-    case 2: // ROSSO - prima parte (3 secondi)
-    case 3: // ROSSO - seconda parte (1 secondo, mentre l'altra coppia ha il giallo)
-      digitalWrite(LED_GREEN, LOW);
-      digitalWrite(LED_YELLOW, LOW);
-      digitalWrite(LED_RED, HIGH);
-      break;
-  }
-}
-
-
-static void drawDisplay() {
-  if(connected){
-    display->clearDisplay();
-    display->setCursor(0,0);
-    display->printf("Connected with BLE!\n");
-    display->printf("CH: %d\n", channel);
-    display->printf("PAN: 0x%04X\n", PAN_ID);
-    display->printf("MY_ID: 0x%04X\n", MY_ID);
-    display->printf("Master: %s\n", master ? "true" : "false");
-    display->printf("ColorOffset: %s\n", ColorOffset ? "true" : "false");
-    display->display();
-
-  }else{
-    display->clearDisplay();
-    display->setCursor(0,0);
-    display->printf("NotConnected with BLE\n");
-    display->printf("CH: %d\n", channel);
-    display->printf("PAN: 0x%04X\n", PAN_ID);
-    display->printf("MY_ID: 0x%04X\n", MY_ID);
-    display->printf("Master: %s\n", master ? "true" : "false");
-    display->display();    
-  }
-}
-
-volatile bool isSendingCountdown = false;
-uint8_t countdownSentCount = 0; //how many start packet have to send (5)
-unsigned long lastCountdownStep = 0;
-
-void triggerStartCountdown() {
-  if(!master){ 
+void triggerStartCountdown() {  // Runned only by the master
+  if (!master) {
     return;
   }
   isSendingCountdown = true;
@@ -165,125 +84,180 @@ void triggerStartCountdown() {
   waitingToStart = true;
   startSyncTimestamp = now;
   startWaitDuration = 500;
-  lastCountdownStep = now - 50; // Forza l'invio immediato del primo pacchetto (500) al primo giro di loop!
-
+  lastCountdownStep = now - 50;  // Send the first START packet on the next loop iteration.
 }
 
-void sendStartPacket() {   //enters only when isIdle is false
-  if(!isSendingCountdown){
+void sendStartPacket() {      // Runned only by the master
+  if (!isSendingCountdown) {
     return;
   }
 
   unsigned long now = millis();
-  if(now - lastCountdownStep >= 50) { //send the packet every 50 ms
+  if (now - lastCountdownStep >= 50) {  // Space START packets 50 ms apart.
     lastCountdownStep = now;
 
-
     StartMessage str;
-    str.start = true;
-    str.timeToStart = 500 - (countdownSentCount * 50); // 500, 450, 400, 350, 300
+    str.timeToStart = 500 - (countdownSentCount * 50);  // Remaining delay: 500, 450, 400, 350, 300 ms
 
     zigbee->startPacket();
     zigbee->write((uint8_t)START_PKT);
-    zigbee->writeBytes((uint8_t*)&str, sizeof(StartMessage));
+    zigbee->writeBytes((uint8_t *)&str, sizeof(StartMessage));
     zigbee->sendPacket(0xFFFF, false);
 
     countdownSentCount++;
-    if(countdownSentCount >= 5) {
+    if (countdownSentCount >= 9) {    //we send 9 start packets
       isSendingCountdown = false;
     }
   }
 }
 
+void sendHelloPacket() {  // Function runned by all the nodes
+  zigbee->startPacket();
+  zigbee->write((uint8_t)HELLO_PKT);  // Write uint8_t message (hello packet)
+  zigbee->sendPacket(0xFFFF, false);  // Broadcast, false means that we do not want an ACK.
+}
 
-void updateNodeHeartbeat(uint16_t addr) {
-  if (addr == 0 || addr == 0xFFFF || addr == MY_ID) return;
-  
+void updateNodeHeartbeat(uint16_t addr) {   // Function runned by all the nodes
+  if (addr == 0 || addr == 0xFFFF || addr == MY_ID) {
+    return;
+  }
+
   unsigned long now = millis();
   int freeSlot = -1;
-  
+
   for (int i = 0; i < MAX_NODES; i++) {
     if (nodes[i].active) {
       if (nodes[i].addr == addr) {
-        nodes[i].lastSeen = now; //already known node: reset the timer
+        nodes[i].lastSeen = now;  // Refresh the known peer's timeout.
         return;
       }
     } else if (freeSlot == -1) {
-      freeSlot = i; //stores the first free slot
+      freeSlot = i;  // Remember the first free slot.
     }
   }
-  
-  //if not in the list, new node added
+
+  // Add the new peer if there is space.
   if (freeSlot != -1) {
     nodes[freeSlot].addr = addr;
     nodes[freeSlot].lastSeen = now;
     nodes[freeSlot].active = true;
   }
-  
-  uint8_t activeCounter = 0;          //counter for active nodes
+
+  // Count active nodes, including this board in slot 0.
+  uint8_t activeCounter = 0;
   for (int i = 0; i < MAX_NODES; i++) {
     if (nodes[i].active) {
       activeCounter++;
     }
   }
 
-    // Entra qui SOLO nell'istante in cui il 4° peer completa l'array!
+  // Leave idle mode when the last available node slot is filled.
   if (activeCounter == MAX_NODES && isIdle) {
     isIdle = false;
     digitalWrite(LED_YELLOW, LOW);
 
     if (master) {
-      triggerStartCountdown(); // Avvia la raffica dei 5 pacchetti (500..300)
+      triggerStartCountdown();  //only the master will start the sequence to send start packets
     }
   }
-  
 }
 
-void pruneDeadNodes() {       //remove dead nodes from the array
+void pruneDeadNodes() {  // Expire peers that stopped sending hello packets. Function runned by all the nodes
   unsigned long now = millis();
-  //start at i = 1 because nodes[0] is this board
+  // Slot 0 is reserved for this board.
   for (int i = 1; i < MAX_NODES; i++) {
-    if (nodes[i].active && (now - nodes[i].lastSeen > NODE_TIMEOUT)) {  //the node is not active
+    if (nodes[i].active && (now - nodes[i].lastSeen > NODE_TIMEOUT)) {
       nodes[i].active = false;
       nodes[i].addr = 0;
-      isIdle = true;
-    } 
+      isIdle = true;    // Enable error state if a node is dead
+    }
   }
 }
 
 void onZigbeeReceive(rx_info_t *packet) {
   uint16_t senderAddr = packet->src_addr;
-  uint8_t pktType = zigbee->read();
+  uint8_t pktType = zigbee->read(); // Read consume the first byte to understand the type of the message
 
   if (pktType == HELLO_PKT) {
     updateNodeHeartbeat(senderAddr);
-  } 
-  else if (pktType == START_PKT) {
-
+  } else if (pktType == START_PKT) {
     StartMessage msg;
-    zigbee->readBytes((uint8_t*)&msg, sizeof(StartMessage));  //read the payload (remaining time before start)
+    zigbee->readBytes((uint8_t *)&msg, sizeof(StartMessage));  // Read the remaining time before start.
 
+    // Schedule the start from the first accepted START packet in the burst.
     if (!waitingToStart && !isStart) {
       waitingToStart = true;
       startSyncTimestamp = millis();
       startWaitDuration = msg.timeToStart;
-    }  
-  }else{
+    }
+  } else {
     return;
   }
 }
 
-void sendHelloPacket(){
+void trafficLights() {
+  static uint8_t phase = 0;
+  static unsigned long lastSwitch = 0;
 
-  zigbee->startPacket();
-  zigbee->write((uint8_t)HELLO_PKT);  //writes uint8_t 0
-  zigbee->sendPacket(0xFFFF, false);  //false means that we do not want ACK 
+  const unsigned long phaseDurations[4] = {3000, 1000, 3000, 1000}; // Green,yellow,red,red
 
+  // ColorOffset selects green or red at the start.
+  if (!tlInitialized) {
+    phase = ColorOffset ? 0 : 2;
+    lastSwitch = millis();
+    tlInitialized = true;
+  } else if (millis() - lastSwitch >= phaseDurations[phase]) {
+    lastSwitch = millis();
+    phase = (phase + 1) % 4;
+  }
+
+  switch (phase) {
+    case 0:  // Green
+      digitalWrite(LED_GREEN, HIGH);
+      digitalWrite(LED_YELLOW, LOW);
+      digitalWrite(LED_RED, LOW);
+      break;
+
+    case 1:  // Yellow
+      digitalWrite(LED_GREEN, LOW);
+      digitalWrite(LED_YELLOW, HIGH);
+      digitalWrite(LED_RED, LOW);
+      break;
+
+    case 2:  // Red while the other pair is green
+    case 3:  // Stay red while the other pair is yellow
+      digitalWrite(LED_GREEN, LOW);
+      digitalWrite(LED_YELLOW, LOW);
+      digitalWrite(LED_RED, HIGH);
+      break;
+  }
 }
 
-class MasterCallbacks : public BLECharacteristicCallbacks { 
+static void drawDisplay() {
+  if (connected) {
+    display->clearDisplay();
+    display->setCursor(0, 0);
+    display->printf("Connected with BLE!\n");
+    display->printf("CH: %d\n", channel);
+    display->printf("PAN: 0x%04X\n", PAN_ID);
+    display->printf("MY_ID: 0x%04X\n", MY_ID);
+    display->printf("Master: %s\n", master ? "true" : "false");
+    display->printf("ColorOffset: %s\n", ColorOffset ? "true" : "false");
+    display->display();
+  } else {
+    display->clearDisplay();
+    display->setCursor(0, 0);
+    display->printf("NotConnected with BLE\n");
+    display->printf("CH: %d\n", channel);
+    display->printf("PAN: 0x%04X\n", PAN_ID);
+    display->printf("MY_ID: 0x%04X\n", MY_ID);
+    display->printf("Master: %s\n", master ? "true" : "false");
+    display->display();
+  }
+}
 
-  void onWrite(BLECharacteristic *c) {  //function to deciding who is the master and who is the slave
+class MasterCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) {  // Set the node's role.
     String v = c->getValue();
     v.trim();
     v.toLowerCase();
@@ -295,10 +269,10 @@ class MasterCallbacks : public BLECharacteristicCallbacks {
     } else {
       return;
     }
-    
+
     c->setValue(master ? "master" : "slave");
-    applyZigbeeConfig();  //appling master to the ZigBee setup
-    
+    applyZigbeeConfig();  // Apply the new role to the ZigBee configuration.
+
     if (master && !isIdle) {
       triggerStartCountdown();
     }
@@ -306,8 +280,7 @@ class MasterCallbacks : public BLECharacteristicCallbacks {
 };
 
 class ColorOffsetCallbacks : public BLECharacteristicCallbacks {
-
-  void onWrite(BLECharacteristic *c) {  //function to deciding who have to start green or red
+  void onWrite(BLECharacteristic *c) {  // Select green or red for the first phase.
     String v = c->getValue();
     v.trim();
     v.toLowerCase();
@@ -324,31 +297,27 @@ class ColorOffsetCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
-class ServerCallbacks : public BLEServerCallbacks{
-
-  void onConnect(BLEServer *s){
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *s) {
     connected = true;
   }
 
-  void onDisconnect(BLEServer *s){
+  void onDisconnect(BLEServer *s) {
     connected = false;
     BLEDevice::startAdvertising();
   }
-
-
 };
 
-void setup(){
-
+void setup() {
   IoTBoard::init_serial();
   IoTBoard::init_buttons();
   IoTBoard::init_display();
   IoTBoard::init_leds();
 
   IoTBoard::init_spi();
-  if(IoTBoard::init_zigbee()){
+  if (IoTBoard::init_zigbee()) {
     display->clearDisplay();
-    display->setCursor(0,0);
+    display->setCursor(0, 0);
     display->println("ZIGBEE OK");
     display->display();
     Serial.printf("ZigBee OK\n");
@@ -356,20 +325,18 @@ void setup(){
 
   applyZigbeeConfig();
 
-  BLEDevice::init("TF-orange");  //blue, black, white, orange
+  BLEDevice::init("TF-white");  // blue, black, white, orange
   BLEServer *server = BLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
   BLEService *svc = server->createService(SERVICE_UUID);
 
-  BLECharacteristic *masterCharacteristic = svc->createCharacteristic(MASTER_UUID,
-    BLECharacteristic::PROPERTY_READ |
-    BLECharacteristic::PROPERTY_WRITE);
+  BLECharacteristic *masterCharacteristic = svc->createCharacteristic(
+      MASTER_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
   masterCharacteristic->setValue(master ? "master" : "slave");
   masterCharacteristic->setCallbacks(new MasterCallbacks());
 
-  BLECharacteristic *ColorOffsetCharacteristic = svc->createCharacteristic(ColorOffset_UUID,
-    BLECharacteristic::PROPERTY_READ |
-    BLECharacteristic::PROPERTY_WRITE);
+  BLECharacteristic *ColorOffsetCharacteristic = svc->createCharacteristic(
+      ColorOffset_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
   ColorOffsetCharacteristic->setValue(ColorOffset ? "true" : "false");
   ColorOffsetCharacteristic->setCallbacks(new ColorOffsetCallbacks());
 
@@ -388,44 +355,43 @@ void setup(){
   nodes[0].active = true;
 }
 
-
-void loop(){
-
+void loop() {
   sendStartPacket();
 
-  if(isStart){
+  if (isStart) {
     trafficLights();
   }
 
-  if (waitingToStart && (millis() - startSyncTimestamp >= startWaitDuration)) {
+  if (waitingToStart && millis() - startSyncTimestamp >= startWaitDuration) {
     waitingToStart = false;
-    isStart = true; // Ora master e tutti e 3 gli slave partono nello stesso millisecondo!
+
+    if (!isIdle) {
+      tlInitialized = false;
+      isStart = true;
+    }
   }
 
-  if(IoTBoard::runEvery(1000,1)){ //de-active dead nodes check every second
+  if (IoTBoard::runEvery(1000, 1)) {  // Check for expired peers once a second.
     pruneDeadNodes();
   }
 
-  if(isIdle){
-    if(IoTBoard::runEvery(500,2)){
-      digitalWrite(LED_YELLOW, !digitalRead(LED_YELLOW));  
+  // Blink yellow every 500 ms and reset the traffic light cycle while waiting for peers.
+  if (isIdle) {
+    if (IoTBoard::runEvery(500, 2)) {
+      digitalWrite(LED_YELLOW, !digitalRead(LED_YELLOW));
     }
     isStart = false;
-    waitingToStart = false;
+    //waitingToStart = false;
     tlInitialized = false;
     digitalWrite(LED_GREEN, LOW);
     digitalWrite(LED_RED, LOW);
   }
 
-  if(IoTBoard::runEvery(500 + random(0, 150),3)){ //random jitter to avoid collisions
-    sendHelloPacket();  
+  if (IoTBoard::runEvery(HEARTBEAT_INTERVAL + random(0, 150), 3)) {  // Add jitter to reduce collisions.
+    sendHelloPacket();
   }
 
-  if(IoTBoard::runEvery(500,4)){
+  if (IoTBoard::runEvery(500, 4)) {
     drawDisplay();
-  }  
-    
-
-
-
+  }
 }
