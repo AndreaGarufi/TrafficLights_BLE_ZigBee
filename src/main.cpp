@@ -199,7 +199,7 @@ void trafficLights() {
   static uint8_t phase = 0;
   static unsigned long lastSwitch = 0;
 
-  const unsigned long phaseDurations[4] = {3000, 1000, 3000, 1000}; // Green,yellow,red,red
+  const unsigned long phaseDurations[3] = {3000, 1000, 4000}; // Green,yellow,red,red
 
   // ColorOffset selects green or red at the start.
   if (!tlInitialized) {
@@ -208,7 +208,7 @@ void trafficLights() {
     tlInitialized = true;
   } else if (millis() - lastSwitch >= phaseDurations[phase]) {
     lastSwitch = millis();
-    phase = (phase + 1) % 4;
+    phase = (phase + 1) % 3;
   }
 
   switch (phase) {
@@ -224,8 +224,7 @@ void trafficLights() {
       digitalWrite(LED_RED, LOW);
       break;
 
-    case 2:  // Red while the other pair is green
-    case 3:  // Stay red while the other pair is yellow
+    case 2:  // Stay red while the other pair is yellow
       digitalWrite(LED_GREEN, LOW);
       digitalWrite(LED_YELLOW, LOW);
       digitalWrite(LED_RED, HIGH);
